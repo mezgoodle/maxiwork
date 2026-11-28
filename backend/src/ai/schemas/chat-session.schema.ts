@@ -63,6 +63,9 @@ export class ChatSession {
   @Prop({ type: [ChatMessageSchema], default: [] })
   messages: ChatMessage[];
 
+  @Prop({ required: false })
+  lastInteractionId?: string;
+
   createdAt?: Date;
   updatedAt?: Date;
 }

@@ -118,4 +118,101 @@ describe('AiService', () => {
       expect(result.description).toContain('### Acceptance Criteria');
     });
   });
+
+  describe('streamChat with streaming interactions and previous_interaction_id', () => {
+    it('should stream text deltas, chain tool calls via previous_interaction_id, and persist lastInteractionId', async () => {
+      const mockCreate = jest
+        .fn()
+        .mockImplementationOnce(async function* () {
+          await Promise.resolve();
+          yield {
+            event_type: 'interaction.created',
+            interaction: { id: 'int_turn_1' },
+          };
+          yield {
+            event_type: 'step.start',
+            step: {
+              id: 'call_1',
+              type: 'function_call',
+              name: 'create_task',
+              arguments: { title: 'Test' },
+            },
+          };
+          yield {
+            event_type: 'interaction.completed',
+            interaction: { id: 'int_turn_1' },
+          };
+        })
+        .mockImplementationOnce(async function* () {
+          await Promise.resolve();
+          yield {
+            event_type: 'interaction.created',
+            interaction: { id: 'int_turn_2' },
+          };
+          yield {
+            event_type: 'step.delta',
+            delta: { type: 'text', text: 'Task ' },
+          };
+          yield {
+            event_type: 'step.delta',
+            delta: { type: 'text', text: 'created!' },
+          };
+          yield {
+            event_type: 'interaction.completed',
+            interaction: { id: 'int_turn_2' },
+          };
+        });
+
+      const serviceWithClient = service as unknown as {
+        genAiClient: { interactions: { create: jest.Mock } };
+      };
+      serviceWithClient.genAiClient = {
+        interactions: { create: mockCreate },
+      };
+
+      mockAiSessionsService.getSession.mockResolvedValueOnce({
+        _id: new Types.ObjectId(sessionId),
+        title: 'Existing Chat',
+        lastInteractionId: 'int_prev_0',
+        messages: [],
+      });
+
+      const events: Array<{ event: string; data: Record<string, unknown> }> =
+        [];
+      await service.streamChat(
+        userId,
+        { sessionId, message: 'Create a test task' },
+        (payload) => events.push(payload),
+      );
+
+      expect(mockCreate).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          stream: true,
+          previous_interaction_id: 'int_prev_0',
+          input: 'Create a test task',
+          generation_config: { thinking_level: 'low' },
+        }),
+      );
+      expect(mockCreate).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          stream: true,
+          previous_interaction_id: 'int_turn_1',
+          generation_config: { thinking_level: 'low' },
+        }),
+      );
+      expect(
+        events.filter((e) => e.event === 'token').map((e) => e.data.text),
+      ).toEqual(['Task ', 'created!']);
+      expect(mockAiSessionsService.appendTurn).toHaveBeenCalledWith(
+        sessionId,
+        userId,
+        'Create a test task',
+        'Task created!',
+        expect.any(Array),
+        'int_turn_2',
+      );
+    });
+  });
 });
