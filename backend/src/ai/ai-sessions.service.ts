@@ -116,8 +116,13 @@ export class AiSessionsService {
     userText: string,
     modelText: string,
     toolCalls: ChatToolCallRecord[],
+    lastInteractionId?: string,
   ): Promise<ChatSessionDocument> {
     const session = await this.getSession(sessionId, userId);
+
+    if (lastInteractionId) {
+      session.lastInteractionId = lastInteractionId;
+    }
 
     const userMessage: ChatMessage = {
       role: 'user',

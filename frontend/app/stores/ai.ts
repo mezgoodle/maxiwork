@@ -180,6 +180,7 @@ export const useAiStore = defineStore('ai', () => {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      let currentEvent = '';
 
       while (true) {
         const { value, done } = await reader.read();
@@ -188,8 +189,6 @@ export const useAiStore = defineStore('ai', () => {
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() || '';
-
-        let currentEvent = '';
 
         for (const line of lines) {
           const trimmedLine = line.trim();
