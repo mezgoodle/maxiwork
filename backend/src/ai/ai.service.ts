@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { GoogleGenAI } from '@google/genai';
+import type { Interactions } from '@google/genai';
 import { McpToolsRegistryService } from '../mcp/mcp-tools-registry.service';
 import { AiSessionsService } from './ai-sessions.service';
 import {
@@ -33,8 +34,17 @@ interface GeminiStep {
 }
 
 interface GeminiInteractionResult {
+  id?: string;
   steps?: GeminiStep[];
   output_text?: string | null;
+}
+
+type ThinkingLevelOption = Interactions.ThinkingLevel;
+
+interface StreamedFunctionCall {
+  id?: string;
+  name?: string;
+  arguments?: Record<string, unknown>;
 }
 
 interface ParsedSubtaskJson {
@@ -47,6 +57,7 @@ export class AiService {
   private readonly logger = new Logger(AiService.name);
   private readonly genAiClient: GoogleGenAI | null = null;
   private readonly defaultModel: string;
+  private readonly thinkingLevel: ThinkingLevelOption;
 
   constructor(
     private readonly configService: ConfigService,
@@ -55,18 +66,32 @@ export class AiService {
   ) {
     const apiKey = this.configService.get<string>('GEMINI_API_KEY');
     this.defaultModel =
-      this.configService.get<string>('GEMINI_MODEL') || 'gemini-3.8-flash';
+      this.configService.get<string>('GEMINI_MODEL') || 'gemini-2.5-flash';
+    this.thinkingLevel = this.resolveThinkingLevel(
+      this.configService.get<string>('GEMINI_THINKING_LEVEL'),
+    );
 
     if (apiKey && apiKey.trim() && apiKey !== 'your_gemini_api_key_here') {
-      this.genAiClient = new GoogleGenAI({ apiKey });
+      this.genAiClient = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
       this.logger.log(
-        `Gemini AI Client initialized with model ${this.defaultModel}`,
+        `Gemini AI Client initialized with model ${this.defaultModel} (thinking_level=${this.thinkingLevel})`,
       );
     } else {
       this.logger.warn(
         'GEMINI_API_KEY is not configured or placeholder. AI calls will fall back to simulated responses.',
       );
     }
+  }
+
+  private resolveThinkingLevel(raw?: string | null): ThinkingLevelOption {
+    const allowed: ThinkingLevelOption[] = [
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+    ];
+    return allowed.find((level) => level === raw) ?? 'low';
   }
 
   private buildSystemInstruction(context?: AiStreamContextDto): string {
@@ -142,6 +167,7 @@ CRITICAL BEHAVIORAL RULES:
     const toolCallRecords: ChatToolCallRecord[] = [];
     let accumulatedModelText = '';
     let hasMutatingAction = false;
+    let latestInteractionId = session.lastInteractionId;
     const MAX_TURNS = 5;
 
     try {
@@ -156,36 +182,60 @@ CRITICAL BEHAVIORAL RULES:
         }
         accumulatedModelText = fallbackText;
       } else {
+        let previousInteractionId = session.lastInteractionId;
+        let turnInput: string | InteractionStepLike[] = previousInteractionId
+          ? dto.message
+          : conversationInput;
         let turn = 0;
         let continueLoop = true;
 
         while (continueLoop && turn < MAX_TURNS) {
           turn++;
 
-          const interaction = (await this.genAiClient.interactions.create({
-            model: this.defaultModel,
-            input: conversationInput as unknown as string,
-            tools: geminiTools,
-            system_instruction: systemInstruction,
-          })) as unknown as GeminiInteractionResult;
+          let streamResult: {
+            interactionId?: string;
+            text: string;
+            functionCalls: StreamedFunctionCall[];
+          };
 
-          const steps = Array.isArray(interaction.steps)
-            ? interaction.steps
-            : [];
-          const functionCalls = steps.filter((s) => s.type === 'function_call');
-
-          if (functionCalls.length > 0) {
-            for (const step of steps) {
-              conversationInput.push({
-                type: step.type as InteractionStepLike['type'],
-                name: step.name,
-                call_id: step.id,
-                arguments: step.arguments,
-                content: step.content as
-                  | Array<{ type: 'text'; text: string }>
-                  | undefined,
-              });
+          try {
+            streamResult = await this.executeStreamingInteractionTurn(
+              turnInput,
+              geminiTools,
+              systemInstruction,
+              previousInteractionId,
+              sendEvent,
+            );
+          } catch (err: unknown) {
+            // If chained interaction ID expired/invalid on first turn, fall back to full sliding window
+            if (turn === 1 && previousInteractionId) {
+              this.logger.warn(
+                `Chained interaction ${previousInteractionId} failed; falling back to sliding-window history.`,
+              );
+              previousInteractionId = undefined;
+              turnInput = conversationInput;
+              streamResult = await this.executeStreamingInteractionTurn(
+                turnInput,
+                geminiTools,
+                systemInstruction,
+                undefined,
+                sendEvent,
+              );
+            } else {
+              throw err;
             }
+          }
+
+          if (streamResult.interactionId) {
+            latestInteractionId = streamResult.interactionId;
+          }
+          if (streamResult.text) {
+            accumulatedModelText += streamResult.text;
+          }
+
+          const functionCalls = streamResult.functionCalls;
+          if (functionCalls.length > 0) {
+            const functionResultSteps: InteractionStepLike[] = [];
 
             for (const call of functionCalls) {
               const callId = call.id || `call_${Date.now()}`;
@@ -244,27 +294,23 @@ CRITICAL BEHAVIORAL RULES:
                 },
               });
 
-              conversationInput.push({
+              functionResultSteps.push({
                 type: 'function_result',
                 name: toolName,
                 call_id: callId,
                 result: resultText,
               });
             }
+
+            // Chain tool results onto the current interaction instead of re-sending full history
+            if (streamResult.interactionId) {
+              previousInteractionId = streamResult.interactionId;
+              turnInput = functionResultSteps;
+            } else {
+              turnInput = [...conversationInput, ...functionResultSteps];
+            }
           } else {
             continueLoop = false;
-            const outputText = interaction.output_text || '';
-            accumulatedModelText = outputText;
-
-            if (outputText) {
-              const chunks = outputText.match(/.{1,16}/gs) || [outputText];
-              for (const chunk of chunks) {
-                sendEvent({
-                  event: 'token',
-                  data: { text: chunk },
-                });
-              }
-            }
           }
         }
       }
@@ -275,6 +321,7 @@ CRITICAL BEHAVIORAL RULES:
         dto.message,
         accumulatedModelText,
         toolCallRecords,
+        latestInteractionId,
       );
 
       sendEvent({
@@ -293,6 +340,74 @@ CRITICAL BEHAVIORAL RULES:
         data: { message },
       });
     }
+  }
+
+  /**
+   * Executes a single streaming interaction turn and forwards text deltas to SSE in real time.
+   */
+  private async executeStreamingInteractionTurn(
+    input: string | InteractionStepLike[],
+    tools: Interactions.Tool[],
+    systemInstruction: string,
+    previousInteractionId: string | undefined,
+    sendEvent: (event: SseEventPayload) => void,
+  ): Promise<{
+    interactionId?: string;
+    text: string;
+    functionCalls: StreamedFunctionCall[];
+  }> {
+    if (!this.genAiClient) {
+      return { text: '', functionCalls: [] };
+    }
+
+    const stream = await this.genAiClient.interactions.create({
+      model: this.defaultModel,
+      input: input as unknown as string,
+      tools,
+      system_instruction: systemInstruction,
+      generation_config: {
+        thinking_level: this.thinkingLevel,
+      },
+      stream: true,
+      ...(previousInteractionId
+        ? { previous_interaction_id: previousInteractionId }
+        : {}),
+    });
+
+    let interactionId: string | undefined;
+    let text = '';
+    const functionCalls: StreamedFunctionCall[] = [];
+
+    for await (const event of stream) {
+      if (
+        (event.event_type === 'interaction.created' ||
+          event.event_type === 'interaction.completed') &&
+        event.interaction?.id
+      ) {
+        interactionId = event.interaction.id;
+      } else if (
+        event.event_type === 'step.delta' &&
+        event.delta.type === 'text' &&
+        event.delta.text
+      ) {
+        text += event.delta.text;
+        sendEvent({
+          event: 'token',
+          data: { text: event.delta.text },
+        });
+      } else if (
+        event.event_type === 'step.start' &&
+        event.step.type === 'function_call'
+      ) {
+        functionCalls.push({
+          id: event.step.id,
+          name: event.step.name,
+          arguments: event.step.arguments,
+        });
+      }
+    }
+
+    return { interactionId, text, functionCalls };
   }
 
   async suggestSubtasks(
@@ -340,6 +455,9 @@ Do not wrap in markdown quotes or extra text. Return raw JSON.`;
       const response = (await this.genAiClient.interactions.create({
         model: this.defaultModel,
         input: prompt,
+        generation_config: {
+          thinking_level: this.thinkingLevel,
+        },
       })) as unknown as GeminiInteractionResult;
 
       const rawText = response.output_text || '[]';
@@ -429,6 +547,9 @@ Return ONLY the revised Markdown text without introductory or concluding convers
       const response = (await this.genAiClient.interactions.create({
         model: this.defaultModel,
         input: prompt,
+        generation_config: {
+          thinking_level: this.thinkingLevel,
+        },
       })) as unknown as GeminiInteractionResult;
 
       const output = response.output_text || currentDesc;
